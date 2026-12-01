@@ -227,15 +227,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: project/friendlywrt/dl
-          key: friendlywrt-dl-${{ needs.prepare.outputs.version }}-${{ matrix.set }}
-          restore-keys: friendlywrt-dl-${{ needs.prepare.outputs.version }}-
+          # v2：v1 缓存曾被下一步的 find -size -1024c 误删 go-mod-cache 内的小文件而损坏
+          key: friendlywrt-dl-v2-${{ needs.prepare.outputs.version }}-${{ matrix.set }}
+          restore-keys: friendlywrt-dl-v2-${{ needs.prepare.outputs.version }}-
 
       - name: Download package
         run: |
           cd project/friendlywrt
           make download -j$(nproc)
-          find dl -size -1024c -exec ls -l {} \;
-          find dl -size -1024c -exec rm -f {} \;
+          # 只清理下载目录里残损的小文件（通常是下载失败留下的错误页）。
+          # 必须排除 go-mod-cache：Go 模块里的 go.mod / *.go 源码同样小于 1024B，
+          # 一旦被删，docker-compose 等 Go 包会报
+          # "build constraints exclude all Go files" / "no required module provides package"
+          find dl -not -path 'dl/go-mod-cache/*' -size -1024c -exec ls -l {} \;
+          find dl -not -path 'dl/go-mod-cache/*' -size -1024c -exec rm -f {} \;
 
       - name: Compile friendlyWrt
         id: compile
