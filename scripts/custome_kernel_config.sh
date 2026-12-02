@@ -18,15 +18,36 @@ CONFIGS=(
 )
 
 # ===== rtw88 兼容补丁（自动注入，勿手改本段） =====
-# 背景：build-kernel.sh 无条件 git clone lwfinger/rtw88 并用 6.1 内核编译，
-#       但 rtw8723b.c 用了 6.7+ 才有的 FIELD_PREP_CONST，导致
+# 背景：build-kernel.sh 会无条件 git clone lwfinger/rtw88 并用 6.1 内核编译，
+#       但上游 master 有两处不兼容 6.1：
+#
+#   修补 1（FIELD_PREP_CONST，run #2 报错）
+#     rtw8723b.c 用了 Linux v6.7 才加入 include/linux/bitfield.h 的宏
+#     FIELD_PREP_CONST，6.1 内核没有，报
 #       error: implicit declaration of function 'FIELD_PREP_CONST'
-# 做法：提前把 rtw88 克隆到 build-kernel.sh 期望的 out/rtw88 并修补源码，
-#       这样 build-kernel.sh 里 `if [ ! -d rtw88 ]` 为假，直接用修好的树编译。
+#     处理：对没有自带兼容宏定义的文件，把 FIELD_PREP_CONST 换成 FIELD_PREP。
+#     注意 rtw8703b.c 自带 `#define FIELD_PREP_CONST` 兜底，必须跳过不动。
+#
+#   修补 2（SDIO_*_REALTEK 未声明，run #6 报错）
+#     rtw8723bs.c 写的是
+#       #include <linux/mmc/sdio_ids.h>
+#     但内核 sdio_ids.h 直到 v6.7 才加入 SDIO_VENDOR_ID_REALTEK 等宏，
+#     6.1 里没有，报
+#       error: 'SDIO_VENDOR_ID_REALTEK' undeclared
+#     而 rtw88 仓库根目录自带 sdio_ids.h（含全部 REALTEK 宏）。
+#     同目录其它 5 个 SDIO 驱动（rtw8723cs/rtw8723ds/rtw8821cs/rtw8822bs/
+#     rtw8822cs）都正确写成 `#include "sdio_ids.h"`，只有 rtw8723bs.c 写错。
+#     处理：改成仓库自带的相对 include。
+#     <linux/mmc/sdio_func.h> 必须保留——SDIO_DEVICE() 宏在里面。
+#
+# 做法：提前把 rtw88 克隆到 build-kernel.sh 期望的 out/rtw88 并就地修补，
+#       这样 build-kernel.sh 里 `if [ ! -d rtw88 ]` 为假，直接复用修好的树。
 patch_rtw88_for_kernel_6_1() {
-  local outdir f left=0
+  local outdir f left=0 fixed=0
   outdir=$(readlink -f scripts/sd-fuse/out 2>/dev/null) || outdir=""
   [ -n "${outdir}" ] || outdir="scripts/sd-fuse/out"
+  # manifest 的 <linkfile dest="out" src="out"/> 可能指向软链，
+  # 直接 mkdir -p 会因 File exists 失败，所以先解析真身再建目录。
   mkdir -p "${outdir}" || return 0
 
   if [ ! -d "${outdir}/rtw88" ]; then
@@ -35,6 +56,7 @@ patch_rtw88_for_kernel_6_1() {
       || { echo "[rtw88][WARN] 克隆失败，交回上游脚本处理"; return 0; }
   fi
 
+  # ---------- 修补 1：FIELD_PREP_CONST -> FIELD_PREP ----------
   for f in "${outdir}"/rtw88/*.c; do
     if [ ! -f "$f" ]; then
       continue
@@ -50,6 +72,26 @@ patch_rtw88_for_kernel_6_1() {
     echo "[rtw88] 已修补 $(basename "$f"): FIELD_PREP_CONST -> FIELD_PREP"
   done
 
+  # ---------- 修补 2：SDIO_*_REALTEK 未声明 ----------
+  for f in "${outdir}"/rtw88/*.c; do
+    if [ ! -f "$f" ]; then
+      continue
+    fi
+    # 只处理错误地 include 了内核 sdio_ids.h 的文件；
+    # 仓库自带 sdio_ids.h 存在才修，否则不改（避免制造新的缺失）。
+    if ! grep -q '^[[:space:]]*#[[:space:]]*include[[:space:]]*<linux/mmc/sdio_ids\.h>' "$f"; then
+      continue
+    fi
+    if [ ! -f "${outdir}/rtw88/sdio_ids.h" ]; then
+      echo "[rtw88][WARN] $(basename "$f") 需要 sdio_ids.h 但仓库无此文件，跳过"
+      continue
+    fi
+    sed -i -E 's@^([[:space:]]*)#[[:space:]]*include[[:space:]]*<linux/mmc/sdio_ids\.h>.*@\1#include "sdio_ids.h"@' "$f"
+    echo "[rtw88] 已修补 $(basename "$f"): <linux/mmc/sdio_ids.h> -> \"sdio_ids.h\""
+    fixed=$((fixed + 1))
+  done
+
+  # ---------- 校验 ----------
   for f in "${outdir}"/rtw88/*.c; do
     if [ ! -f "$f" ]; then
       continue
@@ -65,7 +107,11 @@ patch_rtw88_for_kernel_6_1() {
     echo "[rtw88][ERROR] 仍有 ${left} 处 FIELD_PREP_CONST 未替换"
     return 1
   fi
-  echo "[rtw88] 修补完成，rtw88 $(git -C "${outdir}/rtw88" rev-parse --short HEAD 2>/dev/null || echo '?')"
+  if grep -rq '<linux/mmc/sdio_ids\.h>' "${outdir}/rtw88"/*.c 2>/dev/null; then
+    echo "[rtw88][ERROR] 仍有文件 include 内核 sdio_ids.h"
+    return 1
+  fi
+  echo "[rtw88] 修补完成（sdio 修正 ${fixed} 个文件），rtw88 $(git -C "${outdir}/rtw88" rev-parse --short HEAD 2>/dev/null || echo '?')"
   return 0
 }
 patch_rtw88_for_kernel_6_1 || exit 1
