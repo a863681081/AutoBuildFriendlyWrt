@@ -116,6 +116,55 @@ patch_rtw88_for_kernel_6_1() {
 }
 patch_rtw88_for_kernel_6_1 || exit 1
 
+# ===== 内核 cmdline 注入（NVMe APST / PCIe 省电 全关） =====
+# 三个参数都不是 defconfig 的 CONFIG_*，而是内核启动命令行，只能写在 dts 的
+# /chosen/bootargs 里。rk3568-nanopi5-rev01..rev07 全部 include 本 common 文件，
+# 改一处即可覆盖 R5S / R5S LTS / R5S C1 / R5C 全部型号。
+#
+#   nvme_core.default_ps_max_latency_us=0
+#     drivers/nvme/host/core.c 里是 module_param(default_ps_max_latency_us)，
+#     默认 100000；设为 0 = 彻底禁用 NVMe APST，盘永不自休眠。
+#     nvme 是内建（CONFIG_BLK_DEV_NVME=y），所以必须带 nvme_core. 前缀，
+#     裸写 default_ps_max_latency_us=0 不会被识别。
+#   pcie_aspm=off
+#     drivers/pci/pcie/aspm.c __setup("pcie_aspm=")，关 PCIe 链路省电。
+#   pcie_port_pm=off
+#     drivers/pci/pci.c __setup("pcie_port_pm=")，关端口电源管理。
+patch_kernel_cmdline() {
+  local dts="kernel/arch/arm64/boot/dts/rockchip/rk3568-nanopi5-common.dtsi"
+  local extra="nvme_core.default_ps_max_latency_us=0 pcie_aspm=off pcie_port_pm=off"
+
+  if [ ! -f "${dts}" ]; then
+    echo "[cmdline][ERROR] 找不到 ${dts}（kernel 是否已 repo sync？）"
+    return 1
+  fi
+
+  if grep -q 'nvme_core\.default_ps_max_latency_us' "${dts}"; then
+    echo "[cmdline] ${dts} 已含目标参数，跳过（幂等）"
+    return 0
+  fi
+
+  if ! grep -q 'bootargs[[:space:]]*=[[:space:]]*"earlycon' "${dts}"; then
+    echo "[cmdline][ERROR] ${dts} 中未找到预期的 bootargs 行，拒绝盲目修改"
+    return 1
+  fi
+
+  sed -i "s@\(bootargs[[:space:]]*=[[:space:]]*\"earlycon[^\"]*coherent_pool=1m\)\"@\1 ${extra}\"@" "${dts}"
+
+  if ! grep -q 'nvme_core\.default_ps_max_latency_us=0' "${dts}" \
+     || ! grep -q 'pcie_aspm=off' "${dts}" \
+     || ! grep -q 'pcie_port_pm=off' "${dts}"; then
+    echo "[cmdline][ERROR] 注入后校验失败，当前内容："
+    grep -n 'bootargs' "${dts}"
+    return 1
+  fi
+
+  echo "[cmdline] 已注入 ${extra}"
+  grep -n 'bootargs' "${dts}"
+  return 0
+}
+patch_kernel_cmdline || exit 1
+
 if [ ${#CONFIGS[@]} -eq 0 ]; then
   echo "[INFO] 未配置内核自定义参数，跳过（编辑 scripts/custome_kernel_config.sh 的 CONFIGS 数组启用）"
   return 0 2>/dev/null || exit 0
